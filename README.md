@@ -1,8 +1,26 @@
 # Predictive Modeling in R
 
-**[Read the full report ↗](https://leonavracar.github.io/predictive-modeling-r/)** · [R Markdown](predictive_modeling.Rmd) · [Results](results/) · [Reproduce the analysis](#reproduce-the-analysis)
+A collection of statistical and machine learning analyses exploring
+predictive modeling, feature selection, model validation and time
+series forecasting across five datasets.
 
-How much do our predictions change when we simplify a model? We compare linear and logistic regression with Ridge, Lasso, elastic net and decision trees. For the Lake Huron time series, we also test how well we can predict the following year’s water level.
+**[📊 View the full interactive report](https://leonavracar.github.io/predictive-modeling-r/)**
+
+The report includes 26 figures, model diagnostics, decision tree
+visualizations and reproducible R code.
+
+## Methods
+
+- **Regression:** Multiple linear regression, logistic regression,
+  Ridge, Lasso and Elastic Net
+- **Machine Learning:** Classification and regression trees,
+  cost-complexity pruning
+- **Model Evaluation:** Nested cross-validation, ROC curves, AUC,
+  sensitivity, specificity, RMSE and MAE
+- **Time Series:** Autocorrelation, autoregressive modeling (AR)
+  and rolling forecasting
+- **Exploratory Analysis:** Correlation analysis, variable selection,
+  residual diagnostics and influential observations
 
 ## What changes when we prune a tree?
 
