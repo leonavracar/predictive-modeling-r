@@ -1,0 +1,1093 @@
+---
+title: "Predictive modeling in R"
+author: "Leona-Valentina Vracar"
+lang: en
+output:
+  html_document:
+    theme: null
+    mathjax: null
+    highlight: null
+    self_contained: true
+    fig_width: 9
+    fig_height: 4
+    fig_retina: 2
+---
+
+```{r setup, include=FALSE}
+# Render from the project directory with rmarkdown::render("predictive_modeling.Rmd").
+# Dependencies are installed separately. No input files or network requests are needed.
+required <- c("htmltools", "carData", "glmnet", "MASS", "rpart", "pROC", "knitr", "rmarkdown")
+missing_pkgs <- required[!vapply(required, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs)) stop("Install these packages first: ", paste(missing_pkgs, collapse = ", "))
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, fig.align = "center",
+                      out.width = "100%", dpi = 110)
+options(scipen = 5)
+RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+alphas <- c(Ridge = 0, Lasso = 1, "Elastic net" = 0.5)
+seed <- 123L
+cutoff <- 0.5
+n_repeats <- 5L
+k_outer <- 5L
+fmt <- function(x, d = 2L) formatC(x, digits = d, format = "f")
+pct <- function(x) paste0(fmt(100 * x, 1), "%")
+table_html <- function(df, caption) {
+  cat('\n<div class="tablebox" tabindex="0">\n',
+      knitr::kable(df, "html", row.names = FALSE, caption = caption,
+                   align = c("l", rep("r", ncol(df) - 1L)), escape = TRUE),
+      '\n</div>\n\n', sep = "")
+}
+```
+
+```{r shared-functions, include=FALSE}
+# Balance fold sizes within each stratum, using the same split for every alpha.
+folds <- function(n, k, seed, strata = rep(1L, n)) {
+  stopifnot(length(strata) == n, !anyNA(strata), all(table(strata) >= k))
+  set.seed(seed)
+  ids <- integer(n)
+  for (ii in split(seq_len(n), strata)) {
+    ids[ii] <- sample(rep(seq_len(k), length.out = length(ii)))
+  }
+  ids
+}
+
+fit_penalties <- function(x, y, family, foldid) {
+  fits <- lapply(alphas, function(a) {
+    glmnet::cv.glmnet(x, y, alpha = a, foldid = foldid, family = family,
+                      standardize = TRUE,
+                      type.measure = if (family == "binomial") "deviance" else "mse")
+  })
+  fits
+}
+
+# Choose the tree with the fewest splits within one SE of minimum CV error.
+# The cptable belongs to the training fit only. Keep the full fit for comparison.
+fit_cart <- function(dat, outcome, method, seed, k) {
+  set.seed(seed)
+  full <- rpart::rpart(reformulate(setdiff(names(dat), outcome), response = outcome),
+                       data = dat, method = method,
+                       control = if (method == "class") rpart::rpart.control(cp = .01, xval = k) else
+                         rpart::rpart.control(cp = 0, xval = k, minsplit = 10, minbucket = 4))
+  cp <- full$cptable
+  if (nrow(cp) == 1L) return(list(full = full, pruned = full, cp = cp[1, "CP"]))
+  best <- which.min(cp[, "xerror"])
+  eligible <- which(cp[, "xerror"] <= cp[best, "xerror"] + cp[best, "xstd"])
+  chosen <- eligible[which.min(cp[eligible, "nsplit"])]
+  value <- unname(cp[chosen, "CP"])
+  list(full = full, pruned = rpart::prune(full, cp = value), cp = value)
+}
+
+check_data <- function(df) {
+  stopifnot(!anyNA(df), !anyDuplicated(names(df)),
+            all(vapply(df, function(z) !is.numeric(z) || all(is.finite(z)), logical(1))))
+}
+```
+
+```{r classification-fit, include=FALSE}
+# Preserve the MASS training/test split. Use a four-feature reference model and an
+# unrestricted logistic model to separate the effect of feature choice from shrinkage.
+train <- MASS::Pima.tr
+test <- MASS::Pima.te
+check_data(train)
+check_data(test)
+stopifnot(identical(names(train), names(test)), nrow(train) == 200, nrow(test) == 332,
+          identical(levels(train$type), c("No", "Yes")),
+          identical(levels(train$type), levels(test$type)))
+features <- setdiff(names(train), "type")
+train_x <- as.matrix(train[features])
+train_y <- as.integer(train$type == "Yes")
+fold_id <- folds(nrow(train), 10L, seed, train$type)
+reference <- glm(type ~ age + bmi + glu + ped, data = train, family = binomial())
+full_logit <- glm(type ~ ., data = train, family = binomial())
+stopifnot(reference$converged, full_logit$converged)
+penalties <- fit_penalties(train_x, train_y, "binomial", fold_id)
+trees <- fit_cart(train, "type", "class", seed, 10L)
+
+# Use the minimum-deviance rule for all three primary penalized models.
+# Results under the one-SE rule appear separately. Neither rule uses test scores.
+predict_binary <- function(new_data) {
+  new_x <- as.matrix(new_data[features])
+  stopifnot(identical(colnames(train_x), colnames(new_x)))
+  penalty_probs <- function(s) {
+    vapply(penalties, function(fit) {
+      as.numeric(predict(fit, newx = new_x, s = s, type = "response"))
+    }, numeric(nrow(new_data)))
+  }
+  scores <- cbind(
+    "Logistic (4)" = predict(reference, newdata = new_data, type = "response"),
+    "Logistic (7)" = predict(full_logit, newdata = new_data, type = "response"),
+    penalty_probs("lambda.min"),
+    "Full tree" = predict(trees$full, newdata = new_data, type = "prob")[, "Yes"],
+    "Pruned tree" = predict(trees$pruned, newdata = new_data, type = "prob")[, "Yes"]
+  )
+  alt <- penalty_probs("lambda.1se")
+  stopifnot(all(is.finite(c(scores, alt))), min(scores, alt) >= 0, max(scores, alt) <= 1)
+  list(primary = scores, one_se = alt)
+}
+pred <- predict_binary(test[features])
+truth <- test$type == "Yes"
+
+roc_fit <- function(y, score) {
+  pROC::roc(as.integer(y), score, levels = c(0, 1), direction = "<", quiet = TRUE)
+}
+binary_metrics <- function(y, score, threshold = cutoff) {
+  positive <- score > threshold
+  tp <- sum(positive & y)
+  tn <- sum(!positive & !y)
+  fp <- sum(positive & !y)
+  fn <- sum(!positive & y)
+  stopifnot(tp + tn + fp + fn == length(y))
+  c(AUC = as.numeric(pROC::auc(roc_fit(y, score))),
+    Accuracy = (tp + tn) / length(y), Sensitivity = tp / (tp + fn),
+    Specificity = tn / (tn + fp), TP = tp, FP = fp, TN = tn, FN = fn)
+}
+score_matrix <- function(x) t(apply(x, 2, function(p) binary_metrics(truth, p)))
+scores <- score_matrix(pred$primary)
+one_se <- score_matrix(pred$one_se)
+ref <- scores["Logistic (4)", ]
+ref_stats <- coef(summary(reference))
+roc_ref <- roc_fit(truth, pred$primary[, "Logistic (4)"])
+auc_ci <- as.numeric(pROC::ci.auc(roc_ref, method = "delong"))
+classification_table <- function(x) {
+  data.frame(Model = rownames(x), AUC = fmt(x[, "AUC"], 4),
+             Accuracy = pct(x[, "Accuracy"]), Sensitivity = pct(x[, "Sensitivity"]),
+             Specificity = pct(x[, "Specificity"]), x[, c("TP","FP","TN","FN")],
+             row.names = NULL, check.names = FALSE)
+}
+```
+
+```{r continuous-models, include=FALSE}
+# Outer held-out rows are used only for scoring. Fitting, standardization, penalty
+# selection and pruning are repeated inside each outer training subset.
+one_split <- function(tr, va, outcome, inner_seed) {
+  features <- setdiff(names(tr), outcome)
+  x <- as.matrix(tr[features])
+  x_new <- as.matrix(va[features])
+  y <- tr[[outcome]]
+  cv <- fit_penalties(x, y, "gaussian", folds(nrow(tr), 5L, inner_seed))
+  penalized <- vapply(cv, function(fit) {
+    as.numeric(predict(fit, newx = x_new, s = "lambda.min"))
+  }, numeric(nrow(va)))
+  linear <- lm(reformulate(features, response = outcome), data = tr)
+  cart <- fit_cart(tr, outcome, "anova", inner_seed + 1L, 5L)
+  estimates <- cbind("Training mean" = rep(mean(y), nrow(va)),
+                     "Least squares" = predict(linear, newdata = va[features]),
+                     penalized,
+                     "Pruned tree" = predict(cart$pruned, newdata = va[features]))
+  stopifnot(all(is.finite(estimates)))
+  estimates
+}
+
+benchmark <- function(dat, outcome, offset) {
+  check_data(dat)
+  n <- nrow(dat)
+  y <- dat[[outcome]]
+  runs <- lapply(seq_len(n_repeats), function(rep_id) {
+    run_seed <- offset + 100L * rep_id
+    outer <- folds(n, k_outer, run_seed)
+    held <- lapply(seq_len(k_outer), function(f) {
+      ii <- which(outer == f)
+      yhat <- one_split(dat[-ii, , drop = FALSE], dat[ii, , drop = FALSE],
+                        outcome, run_seed + 2L * f)
+      data.frame(row_id = ii, fold = f, yhat, check.names = FALSE, row.names = NULL)
+    })
+    oof <- do.call(rbind, held)
+    oof <- oof[order(oof$row_id), ]
+    stopifnot(identical(oof$row_id, seq_len(n)))
+    estimates <- as.matrix(oof[, -(1:2)])
+    errors <- sweep(estimates, 1, y, "-")
+    data.frame(Model = colnames(estimates), Repeat = rep_id,
+               RMSE = sqrt(colMeans(errors^2)), MAE = colMeans(abs(errors)),
+               row.names = NULL)
+  })
+  raw <- do.call(rbind, runs)
+  by_method <- split(raw, factor(raw$Model, levels = unique(raw$Model)))
+  summary <- do.call(rbind, lapply(by_method, function(z) {
+    data.frame(Model = z$Model[1], RMSE = mean(z$RMSE), MAE = mean(z$MAE),
+               low = min(z$RMSE), high = max(z$RMSE))
+  }))
+  list(summary = summary, repeats = raw)
+}
+sw <- datasets::swiss
+us <- as.data.frame(datasets::state.x77)
+names(us) <- make.names(names(us))
+sw_result <- benchmark(sw, "Education", 1000L)
+us_result <- benchmark(us, "Murder", 2000L)
+best_row <- function(z) z$summary[which.min(z$summary$RMSE), ]
+best_sw <- best_row(sw_result)
+best_us <- best_row(us_result)
+# Final Swiss refits illustrate coefficient shrinkage only. They never enter the scores.
+sw_x <- as.matrix(sw[setdiff(names(sw), "Education")])
+sw_fits <- fit_penalties(sw_x, sw$Education, "gaussian", folds(nrow(sw), 5L, seed))
+sw_coef <- vapply(sw_fits, function(m) as.numeric(coef(m, s = "lambda.1se"))[-1],
+                  numeric(ncol(sw_x)))
+rownames(sw_coef) <- colnames(sw_x)
+```
+
+<style>
+:root{--ink:#142e43;--muted:#4a6272;--teal:#036d67;--line:#d9e3e6;--wash:#f1f7f6;--rust:#b75232}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{font:17px/1.59 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:var(--ink);margin:0;background:#fff;border-top:7px solid var(--teal)}
+body{max-width:990px!important;margin:auto;padding:0 34px 55px}
+h1.title{padding:38px 0 2px}
+h1.title:before,.eyebrow{display:block;text-transform:uppercase;letter-spacing:.17em;font-weight:750;font-size:12px;color:var(--teal)}
+h1.title:before{content:"Statistical learning   /   Regression and classification";margin-bottom:15px;font-family:Arial,sans-serif}
+h1,h2,h3,h4,p{margin:0}
+h1.title{font:normal clamp(38px,6vw,67px)/1.07 Georgia,serif;letter-spacing:-.04em;margin:12px 0}
+h4.author{font-size:16px;font-weight:600;color:var(--muted);margin-bottom:16px}
+p{margin:13px 0;max-width:82ch}
+p.lead,.lead p{font-size:20px;line-height:1.5;max-width:69ch;margin-top:0}
+h2{font:normal clamp(28px,4vw,39px)/1.18 Georgia,serif;letter-spacing:-.027em;margin:53px 0 14px;padding-top:23px;border-top:1px solid var(--line)}
+h3{font-size:21px;line-height:1.3;margin:32px 0 8px;letter-spacing:-.015em}
+a{color:var(--teal);text-decoration-thickness:1px;text-underline-offset:3px}
+nav{display:flex;flex-wrap:wrap;gap:5px 24px;margin:19px 0;font-size:15px;font-weight:600}
+nav p{margin:0}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:#d6e5e3;margin:27px 0 20px}
+.card{background:var(--wash);padding:19px 22px}
+.card b{display:block;letter-spacing:-.03em;font-size:34px;line-height:1.28;font-variant-numeric:tabular-nums;margin:8px 0}
+.card small{display:block;color:var(--muted);font-size:14px;line-height:1.42}
+.card p{margin:0}
+strong{color:#0c3e56}
+.tablebox{overflow:auto;margin:18px 0 12px}
+table{border-collapse:collapse;width:100%;font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{padding:9px 10px;border-bottom:1px solid var(--line)}
+th{background:#18384d;color:white;font-size:14px}
+td:first-child{font-weight:600}
+tr:nth-child(even) td{background:#f4f7f8}
+caption{text-align:left;font-size:14px;font-weight:600;padding:0 0 9px;color:var(--muted);white-space:normal}
+code{color:#17455c;background:#eff4f6;border-radius:3px;padding:1px 4px;font-size:.91em}
+pre{font-size:14px;padding:12px;background:#eff4f6;overflow:auto}
+img{max-width:100%;height:auto}
+details{border:1px solid var(--line);padding:12px 18px;margin:20px 0;border-radius:6px;font-size:16px}
+summary{font-weight:650;cursor:pointer;color:var(--teal)}
+blockquote{margin:22px 0;padding:2px 20px;border-left:4px solid var(--teal);background:var(--wash)}
+li+li{margin-top:7px}
+@media(max-width:700px){body{font-size:16px}body{padding:0 16px 35px}.cards{grid-template-columns:1fr}.card{padding:13px 16px}.card b{margin:2px 0;font-size:27px}h1.title{padding-top:32px}td,th{padding:7px}table{font-size:14px}td:first-child,th:first-child{position:sticky;left:0}td:first-child{background:white}.tablebox::before{content:"Scroll horizontally for all columns";display:block;font-size:12px;color:var(--muted);margin-bottom:4px}h2{margin-top:34px}}
+@media print{nav{display:none}details>*{display:block}h2,h3{break-after:avoid}.tablebox,.cards,img{break-inside:avoid}body{font-size:11pt}th{color:#17394a}table{font-size:9pt}body{padding:0!important}}
+
+.equation{font:normal 19px/1.55 Georgia,serif;background:var(--wash);padding:14px 18px;border-left:4px solid var(--teal);margin:20px 0;color:var(--ink)}
+div.section.level2{scroll-margin-top:18px}
+pre code{padding:0;line-height:1.5;font-size:13px}
+pre{max-height:460px}
+details summary{line-height:1.45}
+.figure,p:has(>img){max-width:100%;text-align:center}
+@media(max-width:700px){p:has(>img){overflow:auto}p>img{min-width:620px}.equation{font-size:17px}nav{gap:6px 18px}}
+</style>
+
+```{r original-models, include=FALSE}
+# Exploratory fits use the original candidate sets. The outer-fold comparison
+# above uses all recorded predictors, without preselection on assessment rows.
+un <- na.omit(carData::UN)
+stopifnot(all(un$ppgdp > 0), all(un$infantMortality > 0))
+un_raw <- lm(infantMortality ~ ppgdp, un)
+un_log <- lm(log(infantMortality) ~ log(ppgdp), un)
+sw_all <- lm(Education ~ ., sw)
+sw_four <- update(sw_all, . ~ . - Examination)
+sw_three <- update(sw_four, . ~ . - Infant.Mortality)
+sw_less <- update(sw_three, data = sw[rownames(sw) != "V. De Geneve", ])
+us_all <- lm(Murder ~ ., us)
+us_five <- update(us_all, . ~ . - Illiteracy - HS.Grad)
+us_four <- update(us_five, . ~ . - Income)
+us_less <- update(us_four, data = us[rownames(us) != "Alaska", ])
+us_three <- update(us_four, . ~ . - Area)
+logit_five <- glm(type ~ age + bmi + glu + bp + ped, data = train, family = binomial())
+cook <- cooks.distance(reference)
+# No pruning or tuning on these three descriptive diagrams.
+sw_tree <- rpart::rpart(Education ~ Agriculture + Fertility + Catholic,
+                       data = sw, method = "anova", xval = 0)
+us_tree <- rpart::rpart(Murder ~ ., data = us, method = "anova", xval = 0)
+us_small <- rpart::rpart(Murder ~ Population + Life.Exp + Frost,
+                        data = us, method = "anova", xval = 0)
+x_swiss <- sw_x[, colnames(sw_x) != "Examination"]
+x_states <- as.matrix(us[setdiff(names(us), c("Murder", "Area"))])
+cv_swiss <- fit_penalties(x_swiss, sw$Education, "gaussian", folds(nrow(sw), 10, seed))
+cv_states <- fit_penalties(x_states, us$Murder, "gaussian", folds(nrow(us), 10, seed))
+
+# Annual observations are kept in chronological order.
+lake <- data.frame(year = as.numeric(time(datasets::LakeHuron)),
+                   level = as.numeric(datasets::LakeHuron))
+lake$previous <- c(NA_real_, head(lake$level, -1L))
+trend <- lm(level ~ year, lake)
+ar_one <- lm(level ~ previous, lake)
+lag_acf <- function(z) as.numeric(acf(z, plot = FALSE, lag.max = 1)$acf[2])
+r2 <- function(m) summary(m)$r.squared
+p_value <- function(m, term) fmt(coef(summary(m))[term, 4], 3)
+# Same-year comparison of the trend and AR(1), plus the last observation.
+forecast <- do.call(rbind, lapply(tail(seq_len(nrow(lake)), 20), function(i) {
+  earlier <- lake[seq_len(i - 1L), ]
+  target <- lake[i, ]
+  data.frame(Year = target$year, Observed = target$level,
+             Trend = unname(predict(lm(level ~ year, earlier), target)),
+             Previous = target$previous,
+             AR1 = unname(predict(lm(level ~ previous, earlier), target)))
+}))
+fc_errors <- sweep(as.matrix(forecast[, 3:5]), 1, forecast$Observed, "-")
+fc_rmse <- sqrt(colMeans(fc_errors^2))
+fc_mae <- colMeans(abs(fc_errors))
+```
+
+```{r graphics, include=FALSE}
+ink <- "#18384D"
+green <- "#00786F"
+rust <- "#BA502B"
+muted <- "#486173"
+grid <- "#DFE7EA"
+palette_lines <- c(green, rust, "#374F88", "#9266A1", "#AC7916", "#247EAA", "#983F61")
+panels <- function(rows = 1, cols = 2) {
+  par(mfrow = c(rows, cols), mar = c(3.6, 4, 2.4, 1.1), mgp = c(2.2, .6, 0),
+      col.axis = muted, col.lab = ink, col.main = ink, fg = muted, bty = "l",
+      family = "sans", las = 1, cex = 1, cex.axis = .8, cex.lab = .9, cex.main = 1)
+}
+scatter <- function(x, y, xl, yl, title, model = NULL) {
+  plot(x, y, xlab = xl, ylab = yl, main = title, pch = 16, cex = .76,
+       col = adjustcolor(green, .65))
+  if (!is.null(model)) abline(model, col = rust, lwd = 2)
+}
+diagnose <- function(fit) {
+  op <- par(no.readonly = TRUE)
+  on.exit(par(op))
+  panels(2, 2)
+  plot(fit, which = c(1, 2, 3, 5), pch = 16, col = green, cex = .68,
+       cex.id = .7, id.n = 2, sub.caption = "", cex.caption = 1,
+       panel = function(x, y, ...) panel.smooth(x, y, ..., col.smooth = rust))
+}
+matrix_plot <- function(dat, labels = names(dat)) {
+  # Histograms on the diagonal, correlations above it, scatterplots below it.
+  op <- par(no.readonly = TRUE)
+  on.exit(par(op))
+  k <- ncol(dat)
+  par(mfrow = c(k,k), mar = rep(.12,4), family = "sans", cex = 1)
+  for (i in seq_len(k)) for (j in seq_len(k)) {
+    plot.new()
+    plot.window(c(0,1), c(0,1), xaxs = "i", yaxs = "i")
+    rect(0,0,1,1,col = "#f1f6f7",border = NA)
+    x <- dat[[j]]
+    y <- dat[[i]]
+    rescale <- function(v) .07 + .86 * (v - min(v)) / diff(range(v))
+    if (i == j) {
+      h <- hist(x, breaks = 8, plot = FALSE)
+      bars <- seq(.06, .94, length.out = length(h$counts) + 1)
+      rect(head(bars, -1), .07, tail(bars, -1), .07 + .54*h$counts/max(h$counts),
+           col = "#7abbb2", border = "white")
+      text(.5,.82,labels[i],cex = min(.84,.89/strwidth(labels[i],font=2)),font=2,col=ink)
+    } else if (i < j) {
+      r <- cor(x, y)
+      text(.5,.5,fmt(r),cex = .83 + abs(r)*.48, col = if(r < 0) rust else green)
+    } else {
+      points(rescale(x), rescale(y), pch=16, col=adjustcolor(ink,.45), cex=.39)
+      lines(lowess(rescale(x),rescale(y)),col=rust,lwd=1.4)
+    }
+  }
+}
+# Render numeric CART splits directly from the fitted object. The upper
+# branch satisfies the displayed rule. Node numbers follow rpart's numbering.
+tree_plot <- function(fit, unit = "") {
+  f <- fit$frame
+  id <- as.numeric(rownames(f))
+  is_leaf <- f$var == "<leaf>"
+  n <- sum(is_leaf)
+  depth <- floor(log2(id))
+  y <- numeric(nrow(f))
+  y[is_leaf] <- rev(seq_len(n))
+  at <- function(k) match(k, id)
+  for (i in rev(which(!is_leaf))) {
+    children <- at(2*id[i] + 0:1)
+    y[i] <- mean(y[children])
+    stopifnot(sum(f$n[children]) == f$n[i])
+  }
+  first <- cumsum(c(1L, head((1L + f$ncompete + f$nsurrogate) * !is_leaf, -1)))
+  split <- fit$splits[first[!is_leaf], , drop = FALSE]
+  stopifnot(all(rownames(split) == f$var[!is_leaf]), all(abs(split[,"ncat"]) == 1))
+  name <- c("Life.Exp"="Life exp.", "HS.Grad"="HS grad.", "glu"="Glucose",
+            "ped"="Pedigree", "age"="Age", "bp"="BP", "bmi"="BMI")
+  field <- as.character(f$var[!is_leaf])
+  field[field %in% names(name)] <- name[field[field %in% names(name)]]
+  lab <- sub <- character(nrow(f))
+  lab[!is_leaf] <- paste(field, ifelse(split[, "ncat"] < 0, "<", ">="),
+                         vapply(split[, "index"], function(z) format(z, trim=TRUE), ""))
+  sub[] <- paste0("n = ", f$n)
+  fill <- rep("#e9f2f4", length(y))
+  fill[is_leaf] <- green
+  if (fit$method == "class") {
+    prob <- f$yval2[, 5]
+    lab[is_leaf] <- ifelse(prob[is_leaf] > cutoff, "Yes", "No")
+    fill[is_leaf & prob <= cutoff] <- ink
+    sub[is_leaf] <- paste0(pct(prob[is_leaf]), " yes  |  ",f$n[is_leaf]," obs.")
+  } else lab[is_leaf] <- paste0(fmt(f$yval[is_leaf],2),unit)
+  op <- par(no.readonly = TRUE)
+  on.exit(par(op))
+  par(mar = rep(.18, 4), family="sans", xaxs="i", yaxs="i")
+  plot.new()
+  plot.window(c(-.35,max(depth)+.35),c(.47,n+.53))
+  w <- .335
+  for (i in which(!is_leaf)) {
+    child <- at(2*id[i]+0:1)
+    bend <- depth[i] + .43
+    segments(depth[i]+w,y[i],bend,y[i],col=muted)
+    segments(bend,y[child[1]],bend,y[child[2]],col=muted)
+    segments(bend,y[child],depth[child]-w,y[child],col=muted)
+    text(depth[i]+.55,y[child]+.16,c("yes","no"),cex=.65,col=muted)
+  }
+  rect(depth-w,y-.39,depth+w,y+.39,col=fill,border=NA)
+  txt <- ifelse(is_leaf,"white",ink)
+  text(depth,y+.11,lab,cex=min(.93,.60/max(strwidth(lab,font=2))),font=2,col=txt)
+  text(depth,y-.16,sub,cex=min(.76,.61/max(strwidth(sub))),col=txt)
+}
+```
+```{r model-comparisons, include=FALSE}
+compare_lm <- function(models, caption) {
+  table_html(data.frame(Model = names(models), Rows = sapply(models, nobs),
+     Intercept = fmt(sapply(models, function(m) coef(m)[1])),
+     "R²" = fmt(sapply(models, r2), 3),
+     "Adjusted R²" = fmt(sapply(models, function(m) summary(m)$adj.r.squared),3),
+     check.names=FALSE), caption)
+}
+penalty_table <- function(cv, model, rule, caption) {
+  b <- sapply(cv, function(x) as.numeric(coef(x, s=rule)))
+  rownames(b) <- rownames(coef(cv[[1]], s=rule))
+  keep <- unname(coef(model)[rownames(b)])
+  d <- data.frame(Term = rownames(b), Manual = ifelse(is.na(keep),"omitted",fmt(keep,5)),
+                  apply(b,2,fmt,d=5),row.names=NULL,check.names=FALSE)
+  table_html(d,caption)
+}
+penalty_plot <- function(cv, x, labels, measure = "Mean squared error") {
+  op <- par(no.readonly = TRUE)
+  on.exit(par(op))
+  layout(matrix(c(1,1,2,3,4,5,6,7),ncol=2,byrow=TRUE), heights=c(.33,1,1,1))
+  par(mar=rep(.05,4),family="sans", cex=1)
+  plot.new()
+  cols <- palette_lines[seq_along(labels)]
+  legend("center",legend=labels,col=cols,lwd=2,ncol=min(4,length(labels)),
+         bty="n",cex=.8,text.col=ink,x.intersp=.5,y.intersp=1.12)
+  par(mar=c(3.05,4.25,2,1),mgp=c(1.85,.52,0),las=1,cex.axis=.8,cex.lab=.81,
+      col.axis=muted,col.main=ink,col.lab=ink,bty="l",cex.main=.95)
+  for (m in c("Lasso","Ridge","Elastic net")) {
+    z <- cv[[m]]
+    h <- log(z$lambda)
+    beta <- as.matrix(z$glmnet.fit$beta) * apply(x,2,sd)
+    stopifnot(identical(rownames(beta), colnames(x)))
+    matplot(h,t(beta),type="l",lty=1,lwd=2,col=cols,
+            main=paste(m," / coefficients"), xlab="log(lambda)",ylab="Change per SD")
+    abline(h=0,col="#a9b7bc",lty=3)
+    ticks <- log(c(z$lambda.min,z$lambda.1se))
+    abline(v=ticks,lty=c(2,3),col=ink)
+    plot(h,z$cvm,type="n",ylim=range(z$cvlo,z$cvup),main=paste(m," / validation"),
+         xlab="log(lambda)",ylab=measure)
+    polygon(c(h,rev(h)),c(z$cvlo,rev(z$cvup)),col="#d9efec",border=NA)
+    lines(h,z$cvm,col=green,lwd=2)
+    abline(v=ticks,lty=c(2,3),col=ink)
+    points(ticks,z$cvm[match(ticks,h)],pch=16,col=rust,cex=.85)
+  }
+}
+```
+
+<div class="lead">
+In this project, we fit linear and logistic regression models, compare them with Lasso, Ridge and elastic net, and look at how regression and classification trees split the same data. For the Lake Huron time series, we also consider how much information we gain by including the previous year’s water level.
+</div>
+
+<div class="cards">
+<div class="card"><span class="eyebrow">Linear regression</span><b>`r fmt(coef(un_log)[2],3)`</b><small>Estimated slope after taking the natural log of GDP and infant mortality</small></div>
+<div class="card"><span class="eyebrow">Time series</span><b>`r fmt(coef(ar_one)[2],3)`</b><small>AR(1) coefficient for the previous year’s water level in Lake Huron</small></div>
+<div class="card"><span class="eyebrow">Classification</span><b>`r fmt(ref["AUC"],4)`</b><small>Test ROC AUC for the logistic model with four predictors</small></div>
+</div>
+
+<nav aria-label="Report sections">
+<a href="#un">01 &nbsp; UN</a>
+<a href="#swiss">02 &nbsp; Switzerland</a>
+<a href="#usa">03 &nbsp; US states</a>
+<a href="#lake">04 &nbsp; Lake Huron</a>
+<a href="#classification">05 &nbsp; Diabetes</a>
+<a href="#validation">Methods</a>
+<a href="#sources">Data &amp; software</a>
+</nav>
+
+## GDP per capita and infant mortality {#un}
+
+The UN dataset contains national statistics for `r nrow(carData::UN)` countries and territories, mostly from 2009 to 2011. The seven variables are region, group, fertility, GDP per capita, female life expectancy, percentage of the population living in urban areas and infant mortality.
+
+We want to see how infant mortality varies with GDP per capita. We first remove observations with missing values using `na.omit()`. This leaves us with **`r nrow(un)` complete observations** across all seven variables.
+
+### Log transformation and model fitting
+
+Looking at the first scatterplot, we see that infant mortality decreases quite rapidly at lower GDP values. The difference is much smaller at the upper end of the scale. Fitting a straight line to the original data gives us negative fitted values for some of the wealthier countries.
+
+```{r un-scatter, fig.height=3.75, fig.alt="Infant mortality and GDP per capita on the original and natural log scales, with fitted lines."}
+panels()
+scatter(un$ppgdp/1000,un$infantMortality,"GDP per capita (thousand USD)",
+        "Deaths per 1,000 live births","Original values")
+abline(a=coef(un_raw)[1],b=1000*coef(un_raw)[2],col=rust,lwd=2)
+scatter(log(un$ppgdp),log(un$infantMortality),"log(GDP per capita)",
+        "log(infant mortality)","After log transformation",un_log)
+```
+
+After applying the natural logarithm to both variables, the relationship looks much more linear. The adjusted R² is `r fmt(summary(un_raw)$adj.r.squared,3)` for infant mortality and `r fmt(summary(un_log)$adj.r.squared,3)` for log infant mortality. Since we changed the scale of the response, we also look at the residuals to assess the fit.
+
+<details>
+<summary>Residual plots before and after the transformation</summary>
+
+**Original values**
+
+```{r un-raw-diagnostics, fig.height=6, fig.alt="Linear regression diagnostics for untransformed GDP and infant mortality."}
+diagnose(un_raw)
+```
+
+**Log-transformed values**
+
+```{r un-log-diagnostics, fig.height=6, fig.alt="Regression diagnostics after taking the natural log of GDP and infant mortality."}
+diagnose(un_log)
+```
+
+The curvature is less pronounced after the transformation. We can also see that countries with similar GDP per capita still differ considerably in infant mortality.
+
+</details>
+
+### Interpretation of the regression equation
+
+<div class="equation">log(infant mortality) = `r fmt(coef(un_log)[1],5)` − `r fmt(-coef(un_log)[2],5)` × log(GDP per capita)</div>
+
+We can rewrite this equation on the original scale by taking the exponential of both sides. The fitted curve is **exp(`r fmt(coef(un_log)[1],5)`) × (GDP per capita)<sup>`r fmt(coef(un_log)[2],5)`</sup>**. A 1% higher GDP per capita is associated with approximately **`r fmt(100*(1-1.01^coef(un_log)[2]),2)`% lower infant mortality**. This interpretation refers to the fitted geometric mean.
+
+## Education in Switzerland {#swiss}
+
+The `swiss` dataset contains six variables for 47 French-speaking Swiss provinces around 1888. We are interested in **Education**, the percentage of recruits who received an education beyond primary school.
+
+### Multiple linear regression
+
+We first look at how the variables correlate with each other. The histograms on the diagonal show the distribution of each variable. Below the diagonal we see the scatterplots, and above it the corresponding Pearson correlation coefficients.
+
+```{r swiss-pairs, fig.height=6.9, fig.alt="Swiss indicators with histograms, pairwise scatterplots and Pearson correlations."}
+matrix_plot(sw,c("Fertility","Agriculture","Examination","Education","Catholic","Infant mortality"))
+```
+
+Examination correlates with Fertility, Agriculture and Catholic. For a simpler model, we first leave out Examination and then check how much the estimates change when we also remove Infant Mortality. Its coefficient in the four-variable model is `r fmt(coef(sw_four)["Infant.Mortality"],3)`, with a p-value of `r p_value(sw_four,"Infant.Mortality")`.
+
+```{r swiss-comparison, results='asis'}
+compare_lm(list("All five predictors"=sw_all,"Without Examination"=sw_four,
+  "Without Examination and Infant Mortality"=sw_three,
+  "Same three predictors, excluding V. de Genève"=sw_less),
+  "Education · comparison of the linear models")
+```
+
+### Leverage and the observation for V. de Genève
+
+V. de Genève stands out in the residuals versus leverage plot. To see how much this observation influences our estimates, we fit the same model once more without it.
+
+```{r swiss-diagnostics, fig.height=6.1, fig.alt="Residual plots and leverage of the three-predictor education model, including V. de Genève."}
+diagnose(sw_three)
+```
+
+The intercept changes from `r fmt(coef(sw_three)[1])` to `r fmt(coef(sw_less)[1])` and the coefficient for Fertility changes from `r fmt(coef(sw_three)[2],3)` to `r fmt(coef(sw_less)[2],3)`. We keep V. de Genève in the analysis. Its influence is worth reporting, and we have no indication that the observation was recorded incorrectly.
+
+<div class="equation">Education = `r fmt(coef(sw_three)[1],2)` − `r fmt(-coef(sw_three)[2],3)` × Fertility − `r fmt(-coef(sw_three)[3],3)` × Agriculture + `r fmt(coef(sw_three)[4],3)` × Catholic</div>
+
+For example, if the percentage of men working in agriculture increases by one percentage point, the fitted percentage of recruits educated beyond primary school decreases by `r fmt(-coef(sw_three)[3],2)` percentage points, holding the other two variables constant.
+
+### Lasso, Ridge and elastic net
+
+We now shrink the coefficients by adding a penalty. Ridge shrinks the estimates towards zero. Lasso can set some coefficients to zero, which also gives us a way of selecting variables. Elastic net combines the two penalties. We use α = 0 for Ridge, α = 1 for Lasso and α = 0.5 for elastic net.
+
+For comparison with our manual selection, we again leave out Examination and allow the penalized models to decide how much weight to give Infant Mortality.
+
+```{r swiss-coefficients, results='asis'}
+penalty_table(cv_swiss,sw_three,"lambda.1se","Education · coefficients at the one-standard-error penalty")
+```
+
+<details>
+<summary>Coefficient paths and cross-validation curves for all three models</summary>
+
+We use ten-fold cross-validation to choose the penalty. As we move from left to right, the penalty increases. To compare predictors measured in different units, the left panels show the change in the fitted response per standard deviation of each predictor. The right panels show the mean cross-validation error and one standard error on either side. The dashed line marks `lambda.min` and the dotted line marks `lambda.1se`.
+
+```{r swiss-paths, fig.height=8.8, fig.alt="Swiss education coefficient paths and ten-fold mean squared errors for Lasso, Ridge and elastic net."}
+penalty_plot(cv_swiss,x_swiss,c("Fertility","Agriculture","Catholic","Infant mortality"))
+```
+
+</details>
+
+Lasso and elastic net both set the coefficient for Infant Mortality to zero, as we did in our manual selection. Ridge retains it with a small positive coefficient.
+
+One interesting point is what happens when we include Examination again. Despite its correlation with several other variables, all three models retain it at the one-standard-error penalty. We therefore include all five candidate predictors when we compare prediction errors later on.
+
+### Regression tree for Education {#swiss-tree}
+
+We use the same three predictors as in our reduced linear model. We read the tree from left to right, following the upper branch if the condition is true and the lower branch otherwise. At each split, the tree divides the observations into two groups to reduce the sum of squared errors within the groups. Each terminal node shows the mean Education value and the number of provinces in that group.
+
+```{r swiss-tree, fig.height=3.55, fig.alt="Regression tree for Education. Fertility splits at 59.4, followed by Agriculture at 63.3 and 35.9."}
+tree_plot(sw_tree,"%")
+```
+
+For provinces with Fertility below 59.4, the predicted Education level is **24.5%**. For the remaining provinces, the tree splits on Agriculture. The predicted values decrease from 12.86% to 9.44% and finally to 4.94% as the share of men working in agriculture increases. Catholic does not appear in the splits of this tree.
+
+## Murder rates in the United States {#usa}
+
+The `state.x77` dataset contains information on population, income, illiteracy, life expectancy, murder rate, high school graduation, frost days and area for all 50 US states. Here we fit a multiple linear regression model to explain the **1976 murder rate per 100,000 residents**.
+
+### Multiple linear regression and variable selection
+
+```{r us-pairs, fig.height=7.7, fig.alt="Pairwise correlations, distributions and scatterplots for the eight state variables."}
+matrix_plot(us,c("Population","Income","Illiteracy","Life exp.","Murder","HS grad.","Frost","Area"))
+```
+
+Looking at the correlation matrix, we see that Illiteracy and the percentage of high school graduates are negatively correlated. Both are also correlated with life expectancy. We first fit the model with all seven predictors and then consider a smaller model without Illiteracy and HS Grad. The p-value for Income in this model is `r p_value(us_five,"Income")`, so we also look at the fit without Income.
+
+### How much influence does Alaska have on the model?
+
+Alaska stands out in the residuals versus leverage plot. To see whether this has to do with the size of the state, we compare what happens when we remove Alaska with what happens when we leave out Area and keep all 50 states.
+
+```{r us-comparison, results='asis'}
+compare_lm(list("All seven predictors"=us_all,"Without Illiteracy and HS Grad"=us_five,
+                "Population, Life Exp, Frost and Area"=us_four,
+                "Same four predictors, excluding Alaska"=us_less,
+                "Population, Life Exp and Frost"=us_three),
+           "Murder rate · comparison of the linear models")
+```
+
+```{r alaska, fig.height=3.7, fig.alt="Leverage by standardized residual with Alaska highlighted before and after dropping Area."}
+panels()
+for (model in list(us_four,us_three)) {
+  lev <- hatvalues(model)
+  res <- rstandard(model)
+  plot(lev,res,pch=16,col=adjustcolor(green,.72),xlim=c(0,.8),ylim=c(-3,3),
+       xlab="Leverage",ylab="Standardized residual",
+       main=if ("Area" %in% names(coef(model))) "Including Area" else "Without Area")
+  abline(h=0,lty=3,col=muted)
+  points(lev["Alaska"],res["Alaska"],pch=16,col=rust,cex=1.35)
+  text(lev["Alaska"],res["Alaska"],"Alaska",pos=if(lev["Alaska"]>.6) 2 else 4,
+       cex=.83,col=rust)
+}
+```
+
+Alaska’s leverage decreases from **`r fmt(hatvalues(us_four)["Alaska"],3)` to `r fmt(hatvalues(us_three)["Alaska"],3)`** when we remove Area. We decided to keep Alaska and use Population, Life Expectancy and Frost in our reduced model.
+
+<div class="equation">Murder = `r fmt(coef(us_three)[1],2)` + `r fmt(coef(us_three)[2],6)` × Population − `r fmt(-coef(us_three)[3],3)` × Life Expectancy − `r fmt(-coef(us_three)[4],4)` × Frost</div>
+
+Population is given in thousands. For two states with the same population and number of frost days, a difference of one year in life expectancy corresponds to a fitted difference of about `r fmt(abs(coef(us_three)[3]))` fewer murders per 100,000 residents in the state with the higher life expectancy. These figures describe differences between states.
+
+<details>
+<summary>Residual plots for the reduced model</summary>
+
+```{r us-diagnostics, fig.height=6.1, fig.alt="Residual, normal quantile, scale-location and leverage plots for the three-predictor US model."}
+diagnose(us_three)
+```
+
+</details>
+
+### Penalized regression models
+
+We again leave out Area, but this time include the other six predictors. We use ten-fold cross-validation to choose the penalty for each model. This allows us to see whether Lasso and elastic net remove the same variables we removed manually.
+
+```{r us-paths, fig.height=8.8, fig.alt="Coefficient paths and ten-fold mean squared error for Lasso, Ridge and elastic net on the six US predictors."}
+penalty_plot(cv_states,x_states,c("Population","Income","Illiteracy","Life expectancy","HS grad.","Frost"))
+```
+
+The left panels show how the coefficients change as we increase the penalty. We express them per standard deviation so that, for example, the units of Population and Life Expectancy do not determine which curve appears larger. The shaded areas on the right extend one standard error above and below the mean squared error.
+
+For Lasso, the minimum occurs at **λ = `r fmt(cv_states$Lasso$lambda.min,4)`** (dashed line). At **λ = `r fmt(cv_states$Lasso$lambda.1se,4)`** (dotted line), the error is still within one standard error of the minimum. We use the latter value for the coefficient comparison below.
+
+```{r us-coefficients, results='asis'}
+penalty_table(cv_states,us_three,"lambda.1se","Murder rate · coefficients in the original units")
+```
+
+Both Lasso and elastic net remove Income and HS Grad, but retain Illiteracy. This is an interesting difference compared with our manual selection, where we had already removed Illiteracy after looking at the correlations. Ridge retains all six predictors.
+
+### Regression trees for the murder rate {#us-trees}
+
+We first fit a regression tree using all seven predictors. The value at the end of each branch is the mean murder rate for the states in that group.
+
+```{r states-tree-full, fig.height=4.05, fig.alt="US regression tree using all seven predictors with splits on life expectancy and high school graduation."}
+tree_plot(us_tree)
+```
+
+Life expectancy appears in the first split. Of the 21 states with a life expectancy of at least 70.915 years, the 13 with a high school graduation percentage below 59.4 have a mean murder rate of **3.29**. For the remaining eight states, the mean is **5.76**.
+
+We now use only the variables included in our reduced linear model.
+
+```{r states-tree-small, fig.height=4.05, fig.alt="US regression tree using Population, Life Expectancy and Frost. Frost replaces high school graduation in later splits."}
+tree_plot(us_small)
+```
+
+The first split stays the same. Since we have removed HS Grad, the tree now splits on Frost. For the same 21 states, the predicted rate is 3.27 for those with at least 127 frost days and 5.52 for those with fewer. At the other end of the tree, both models assign the same eight states with life expectancy below 69.395 years to a group with a mean rate of `r fmt(max(us_small$frame$yval))`.
+
+### Comparing prediction errors {#regression}
+
+So far we have looked at the fitted models. To see how well they predict observations left out of the fit, we repeat five-fold cross-validation five times. We give the methods the same candidate variables, including Examination in the Swiss data and Area in the US data, and use the mean of the training observations as a simple reference.
+
+```{r regression-table, results='asis'}
+a <- sw_result$summary
+b <- us_result$summary
+stopifnot(identical(a$Model, b$Model))
+table_html(data.frame(Model = a$Model,
+  "Swiss RMSE" = fmt(a$RMSE), "Swiss MAE" = fmt(a$MAE),
+  "US RMSE" = fmt(b$RMSE), "US MAE" = fmt(b$MAE), check.names = FALSE),
+  "Mean errors over five repeats of five-fold cross-validation")
+```
+
+
+Both measures are in the units of the response. Mean absolute error (MAE) tells us by how much we miss on average. Root mean squared error (RMSE) gives more weight to larger errors.
+
+```{r regression-plot, fig.height=3.05, fig.alt="Mean RMSE and range across five partitions for four linear models on the Swiss and US datasets."}
+draw_ranges <- function(sw, us) {
+  op <- par(mfrow = c(1, 2), mar = c(2.3, 7, 2.2, .8), family = "sans",
+            mgp = c(2, .5, 0), las = 1, col.axis = muted)
+  on.exit(par(op))
+  panel <- function(z, label) {
+    d <- z[c("Least squares", names(alphas)), ]
+    y <- rev(seq_len(nrow(d)))
+    ticks <- pretty(range(d$low, d$high), n = 4)
+    plot.new()
+    plot.window(xlim = range(ticks), ylim = c(.5, max(y) + .5))
+    abline(v = ticks, col = grid)
+    axis(1, at = ticks, tick = FALSE, cex.axis = .86)
+    axis(2, at = y, labels = d$Model, tick = FALSE, cex.axis = .86)
+    segments(d$low, y, d$high, y, col = "#87B9B5", lwd = 4)
+    points(d$RMSE, y, pch = 21, cex = 1.4, col = "white", bg = green)
+    title(main = label, adj = 0, col.main = ink, cex.main = .95, line = .5)
+  }
+  panel(sw, "Swiss education")
+  panel(us, "US murder rates")
+}
+draw_ranges(a, b)
+```
+
+
+The dots show the mean RMSE for the four linear models and the lines show the range over five different partitions. In the Swiss data, least squares has the lowest mean RMSE and Ridge has the lowest MAE. The difference between least squares and Lasso is only `r fmt(abs(a["Least squares","RMSE"]-a["Lasso","RMSE"]))` percentage points in RMSE. In the US data, elastic net reduces mean RMSE by `r pct(1-b["Elastic net","RMSE"]/b["Least squares","RMSE"])` compared with least squares.
+
+## Lake Huron water levels {#lake}
+
+The `LakeHuron` time series contains annual measurements of the water level of Lake Huron in feet from 1875 to 1972.
+
+```{r lake-summary, results='asis'}
+v <- lake$level
+table_html(data.frame(Years=length(v),Minimum=fmt(min(v)),Median=fmt(median(v)),
+                      Mean=fmt(mean(v)),Maximum=fmt(max(v)),SD=fmt(sd(v)),IQR=fmt(IQR(v))),
+           "Annual water levels · feet")
+```
+
+### Linear regression over time
+
+```{r lake-trend, fig.height=3.55, fig.alt="Annual water levels of Lake Huron from 1875 to 1972 and the fitted linear trend."}
+panels(1,1)
+plot(lake$year,lake$level,type="l",lwd=1.8,col=green,xlab="Year",ylab="Water level (ft)")
+abline(trend,col=rust,lwd=2)
+legend("topright",c("Observed level","Linear trend"),lty=1,col=c(green,rust),
+       lwd=2,bty="n",cex=.87,text.col=ink)
+```
+
+From the time series plot, there seems to be a decline in water levels as time progresses. The correlation between year and water level is **`r fmt(cor(lake$year,lake$level),3)`**. This agrees with our visual observation, although there are also periods of several years in which the water level increases.
+
+We first fit a simple linear model. The slope of `r fmt(coef(trend)[2],4)` means that the fitted water level decreases by approximately `r fmt(-10*coef(trend)[2],2)` feet per decade. The linear trend explains `r pct(r2(trend))` of the variation in the observed water levels.
+
+<details>
+<summary>Residual plots and the correlation test</summary>
+
+```{r trend-diagnostics, fig.height=6, fig.alt="Linear trend diagnostics showing curvature in the smoothed residuals for Lake Huron."}
+diagnose(trend)
+```
+
+The smoothed line in the residuals versus fitted plot is curved. We also need to consider the order in which the measurements were taken. A two-sided Pearson correlation test gives a nominal p-value of `r format.pval(cor.test(lake$year,lake$level)$p.value,digits=3)` under independence. As we will see below, successive measurements are strongly correlated, so we cannot interpret this p-value as if all 98 observations were independent.
+
+</details>
+
+### Autoregression
+
+To see whether we can predict the water level more accurately, we look at how strongly it correlates with its own past values. A lag of one corresponds to the previous year, a lag of two to the year before that, and so on.
+
+```{r lake-lag, fig.height=3.8, fig.alt="Lake level autocorrelation by lag and scatterplot of consecutive annual water levels."}
+draw_acf <- function(z,title) {
+  ac <- as.numeric(acf(z,lag.max=20,plot=FALSE)$acf)[-1]
+  plot(seq_along(ac),ac,type="h",lwd=3,col=green,xlab="Lag (years)",ylab="Autocorrelation",
+       main=title,ylim=c(-.4,1))
+  abline(h=0,col=muted)
+}
+panels()
+draw_acf(lake$level,"Annual water levels")
+lines(1:20,lag_acf(lake$level)^(1:20),col=rust,lwd=1.7,lty=2)
+scatter(lake$previous[-1],lake$level[-1],"Previous year (ft)","Current year (ft)",
+        "Consecutive measurements",ar_one)
+```
+
+The autocorrelation is highest at lag one (about `r fmt(lag_acf(lake$level))`) and decreases over the next few years. The dashed line shows how it would decrease geometrically if we used the lag-one autocorrelation as the AR(1) coefficient.
+
+Since we see a clear linear relationship between consecutive measurements, we fit an autoregressive model using only the previous year’s level.
+
+<div class="equation">Level<sub>t</sub> = `r fmt(coef(ar_one)[1],3)` + `r fmt(coef(ar_one)[2],5)` × Level<sub>t−1</sub> + ε<sub>t</sub></div>
+
+If the previous year’s level is one foot higher, the fitted level for the current year is about **`r fmt(coef(ar_one)[2])` feet higher**. The R² of `r fmt(r2(ar_one),4)` means that the previous year’s level explains `r pct(r2(ar_one))` of the variation in the `r nobs(ar_one)` observations used for this fit.
+
+### Residual diagnostics
+
+```{r lake-acf, fig.height=3.55, fig.alt="Residual autocorrelations for the trend and AR(1) models on the same axes."}
+panels()
+draw_acf(resid(trend),"Linear trend residuals")
+draw_acf(resid(ar_one),"AR(1) residuals")
+```
+
+The difference is particularly clear at lag one. The residual autocorrelation decreases from `r fmt(lag_acf(resid(trend)))` for the linear trend to `r fmt(lag_acf(resid(ar_one)))` for the AR(1) model.
+
+<details>
+<summary>Residuals versus fitted values and normal Q–Q plot for AR(1)</summary>
+
+```{r ar-diagnostics, fig.height=3.6, fig.alt="Fitted values versus residuals and normal quantiles of the AR(1) residuals."}
+panels()
+plot(ar_one,which=1:2,sub.caption="",pch=16,col=green,cex=.72,cex.id=.7)
+```
+
+</details>
+
+### Predicting the following year
+
+We can check this directly for the last 20 years. Starting in 1953, we fit both models using only the observations available up to the previous year. We then predict the following year’s level and repeat the procedure through 1972. For comparison, we also use the previous year’s level as our prediction without fitting a model.
+
+```{r forecast-errors, results='asis'}
+table_html(data.frame(Model=c("Linear trend","Previous observation","AR(1)"),
+  RMSE=fmt(fc_rmse,3),MAE=fmt(fc_mae,3)),"One-year forecasts · errors in feet, 1953 to 1972")
+```
+
+The AR(1) model gives us a considerably smaller forecast error than the linear trend. Compared with simply carrying the previous value forward, the improvement in RMSE is much smaller, about `r fmt(fc_rmse["Previous"]-fc_rmse["AR1"],3)` feet.
+
+
+## Logistic regression and classification trees {#classification}
+
+The Pima diabetes dataset contains 532 complete records of women of Pima heritage aged 21 or older living near Phoenix, Arizona. We use the original division into **`r nrow(train)` training observations** (`Pima.tr`) and **`r nrow(test)` test observations** (`Pima.te`).
+
+### Exploratory data analysis
+
+We want to explain the variable `type`, which indicates whether a participant had diabetes according to the study criteria. Since there are two possible outcomes, Yes and No, we fit a logistic regression model.
+
+Before fitting the model, we look at the distribution of the seven predictors and their correlations in the training data.
+
+```{r pima-pairs, fig.height=7.25, fig.alt="Histograms, scatterplots and Pearson correlations for the seven predictors in the Pima training data."}
+matrix_plot(train[features],c("Pregnancies","Glucose","Blood pressure","Skinfold","BMI","Pedigree","Age"))
+```
+
+Two pairs stand out. BMI and triceps skinfold thickness are positively correlated (r = `r fmt(cor(train$bmi,train$skin))`), as are age and the number of pregnancies (r = `r fmt(cor(train$age,train$npreg))`). For a simpler model, we decided to retain BMI and age and leave out skinfold thickness and the number of pregnancies. We also fit the model with all seven predictors so we can compare the two.
+
+In the training data, `r pct(mean(train_y))` of participants had diabetes. We keep this in mind when looking at accuracy, since predicting No for everyone would already classify `r pct(1-mean(train_y))` of the training observations correctly.
+
+### Fitting and interpreting the logistic regression model
+
+In the model with age, BMI, glucose, blood pressure and pedigree score, the p-value for blood pressure is `r p_value(logit_five,"bp")`. We then remove blood pressure and obtain the following equation for the log odds of diabetes.
+
+<div class="equation">log(p / (1 − p)) = `r fmt(coef(reference)[1],3)` + `r fmt(coef(reference)["age"],3)` × age + `r fmt(coef(reference)["bmi"],3)` × BMI + `r fmt(coef(reference)["glu"],3)` × glucose + `r fmt(coef(reference)["ped"],3)` × pedigree</div>
+
+```{r coefficient-table, results='asis'}
+co <- ref_stats[c("age", "bmi", "glu", "ped"), , drop = FALSE]
+table_html(data.frame(
+  Predictor = c("Age (years)", "BMI", "Glucose", "Pedigree score"),
+  Coefficient = fmt(co[, 1], 5), "Odds ratio" = fmt(exp(co[, 1]), 3),
+  "Wald p-value" = format.pval(co[, 4], digits = 3), check.names = FALSE),
+  "Training fit · per one-unit increase, holding other predictors fixed")
+```
+
+
+The coefficient for plasma glucose is `r fmt(co["glu",1],5)`. Taking the exponential gives us an odds ratio of `r fmt(exp(co["glu",1]),3)`. This means that a one-unit increase in glucose is associated with approximately `r pct(expm1(co["glu",1]))` higher odds of diabetes, holding the other variables constant.
+
+The pedigree function summarizes information on family history. A difference of 0.1 in the score corresponds to an odds ratio of `r fmt(exp(.1*co["ped",1]),2)`. For age, we estimate approximately `r pct(expm1(co["age",1]))` higher odds per additional year. We interpret the p-values descriptively, since we considered several combinations of predictors.
+
+### Cook’s distance
+
+```{r cook, fig.height=3.1, fig.alt="Cook’s distance for the four-predictor logistic model, with the 4/n threshold marked."}
+panels(1,1)
+plot(seq_along(cook),cook,type="h",lwd=1.5,col=ifelse(cook>4/nrow(train),rust,green),
+     xlab="Training observation",ylab="Cook's distance")
+abline(h=4/nrow(train),col=rust,lty=2)
+legend("topright","4/n",col=rust,lty=2,bty="n",text.col=ink)
+```
+
+Using 4/n as a threshold, we identify **`r sum(cook>4/nrow(train))` observations** for closer inspection. Cook’s distance tells us how much the fit changes when an observation is left out. We found no clear indication of a recording error and decided to keep all observations.
+
+### Penalized logistic regression
+
+We now use the original training data with all seven predictors. As in the linear regression examples, we fit Lasso, Ridge and elastic net. Here the model minimizes the average negative log-likelihood plus a penalty on the coefficients.
+
+For Lasso, the penalty is proportional to the sum of the absolute coefficients. For Ridge, it is proportional to the sum of their squares. The plots on the left show how the coefficients change as we increase λ. On the right we see the mean binomial deviance over ten validation folds. Lower values correspond to smaller prediction errors on this scale.
+
+```{r pima-paths, fig.height=8.9, fig.alt="Coefficient paths and ten-fold binomial deviance for three penalized logistic models."}
+penalty_plot(penalties,train_x,c("Pregnancies","Glucose","Blood pressure","Skinfold","BMI",
+                                "Pedigree","Age"),"Binomial deviance")
+```
+
+The dashed line marks the value with the lowest mean deviance, `lambda.min`. The dotted line marks `lambda.1se`, the largest penalty within one standard error of the minimum. For Lasso, the coefficient for the pedigree score decreases from `r fmt(as.numeric(coef(penalties$Lasso,s="lambda.min")["ped",]),3)` to `r fmt(as.numeric(coef(penalties$Lasso,s="lambda.1se")["ped",]),3)` when we use the stronger penalty.
+
+```{r pima-coefficients, results='asis'}
+penalty_table(penalties,reference,"lambda.min","Logistic regression · coefficients at the minimum-deviance penalty")
+```
+
+Lasso and elastic net both remove blood pressure and skinfold thickness, just as we did manually. One interesting difference is that they retain both age and the number of pregnancies despite the correlation between them. Ridge retains all seven predictors.
+
+### Classification trees {#pima-trees}
+
+We first fit a classification tree on the training data using the default complexity parameter of 0.01. To read the tree, we start on the left and follow the upper branch if the condition is true and the lower branch otherwise. The terminal nodes give the predicted class, the percentage of Yes observations and the number of training observations in the group.
+
+**Before pruning**
+
+```{r classification-initial, fig.height=5.95, fig.alt="Eight-leaf classification tree before pruning, splitting first at a plasma glucose value of 123.5."}
+tree_plot(trees$full)
+```
+
+The first split is at a glucose value of 123.5. For values below 123.5, the next split is on age. For the remaining observations, the tree splits on the pedigree score.
+
+**After pruning**
+
+```{r classification-pruned, fig.height=4.25, fig.alt="Pruned tree with splits on plasma glucose, pedigree score and BMI."}
+tree_plot(trees$pruned)
+```
+
+After pruning, the `r sum(train$glu < 123.5)` observations with glucose below 123.5 are grouped in a single terminal node. On the other side of the tree, we still see the splits on pedigree score, glucose and BMI.
+
+<details>
+<summary>How we selected the complexity parameter</summary>
+
+```{r cp-comparison,results='asis'}
+cp <- trees$full$cptable
+table_html(data.frame("CP"=fmt(cp[,"CP"],6),Splits=cp[,"nsplit"],
+   "Relative training error"=fmt(cp[,"rel error"],3),
+   "Relative CV error"=fmt(cp[,"xerror"],3),"SE"=fmt(cp[,"xstd"],3),
+   check.names=FALSE),"Training data · ten-fold cross-validation")
+```
+
+We choose the smallest tree whose cross-validation error is within one standard error of the minimum. With this split of the training data, the selected complexity parameter is `r fmt(trees$cp,6)`.
+
+</details>
+
+### Making predictions on Pima.te
+
+We now apply the models to the same `r nrow(test)` test observations. A score above 0.50 is classified as Yes. Of the `r sum(truth)` participants with diabetes, our four-variable logistic model correctly identifies `r ref["TP"]` and misses `r ref["FN"]`. Of the `r sum(!truth)` participants without diabetes, it correctly classifies `r ref["TN"]` and incorrectly classifies `r ref["FP"]` as positive.
+
+```{r confusion,results='asis'}
+table_html(data.frame(Observed=c("Yes","No"),"Predicted Yes"=c(ref["TP"],ref["FP"]),
+  "Predicted No"=c(ref["FN"],ref["TN"]),check.names=FALSE),
+  "Confusion matrix · logistic regression with four predictors")
+```
+
+Overall, **`r ref["TP"] + ref["TN"]` of `r length(truth)` observations** are classified correctly, giving us an accuracy of **`r pct(ref["Accuracy"])`**. Sensitivity tells us what proportion of the positive cases we identify. Specificity tells us what proportion of the negative cases we classify correctly.
+
+```{r primary-table, results='asis'}
+table_html(classification_table(scores), "Test results · higher is better for all four scores")
+```
+
+
+TP and TN count true positives and true negatives. FP and FN count false positives and false negatives. The penalized models use `lambda.min`.
+
+```{r error-plot, fig.height=3.7, fig.alt="False negatives and false positives by classifier, with counts for the same test records."}
+ink <- "#18384D"
+green <- "#00786F"
+rust <- "#BA502B"
+muted <- "#486173"
+grid <- "#DFE7EA"
+draw_errors <- function(x) {
+  op <- par(mar = c(2.6, 7.8, 1.9, 1.5), mgp = c(2, 0.5, 0),
+            las = 1, family = "sans", col.axis = muted, xaxs = "i")
+  on.exit(par(op))
+  y <- rev(seq_len(nrow(x)))
+  mx <- max(x[, c("FN", "FP")])
+  plot.new()
+  plot.window(xlim = c(0, mx * 1.16), ylim = c(0.4, length(y) + .6))
+  ticks <- pretty(c(0, mx), n = 6)
+  abline(v = ticks, col = grid)
+  axis(1, at = ticks, tick = FALSE, cex.axis = .83)
+  axis(2, at = y, labels = rownames(x), tick = FALSE, cex.axis = .9)
+  for (err in c("FN", "FP")) {
+    offset <- if (err == "FN") .15 else -.15
+    color <- if (err == "FN") rust else green
+    segments(0, y + offset, x[, err], y + offset, col = color, lwd = 6, lend = 1)
+    text(x[, err], y + offset, x[, err], pos = 4, col = ink, cex = .74, offset = .35)
+  }
+  legend("topleft", inset = c(0, -.15), xpd = NA, horiz = TRUE, bty = "n",
+         legend = c("False negatives", "False positives"), col = c(rust, green),
+         text.col = ink, lwd = 5, cex = .86)
+}
+draw_errors(scores)
+```
+
+
+> Pruning increased the number of correct classifications from **`r sum(scores["Full tree",c("TP","TN")])` to `r sum(scores["Pruned tree",c("TP","TN")])`**. Looking at the two types of errors separately, we see that false positives decreased from `r scores["Full tree","FP"]` to `r scores["Pruned tree","FP"]`, while false negatives increased from `r scores["Full tree","FN"]` to `r scores["Pruned tree","FN"]`.
+
+<details>
+<summary>Comparing predictions at lambda.min and lambda.1se</summary>
+
+```{r alternate-table, results='asis'}
+table_html(classification_table(one_se), "Same test records · one-standard-error rule")
+```
+
+
+For Lasso, accuracy changes only slightly, from `r pct(scores["Lasso","Accuracy"])` to `r pct(one_se["Lasso","Accuracy"])`. The more heavily penalized model gives us `r one_se["Lasso","FP"]` false positives compared with `r scores["Lasso","FP"]`, but also misses `r one_se["Lasso","FN"]` positive cases compared with `r scores["Lasso","FN"]`. We see a similar change in sensitivity and specificity for Ridge and elastic net.
+
+</details>
+
+### Receiver operating characteristic curve
+
+So far we have used a fixed cutoff of 0.50. The ROC curve shows how sensitivity changes with the false positive rate as we vary this cutoff. The diagonal represents random ranking. Each dot marks the cutoff we used in the table.
+
+```{r roc-comparison, fig.height=4.2, fig.alt="ROC curves for four-variable logistic regression, Lasso and the pruned classification tree. Points show the threshold of 0.50."}
+draw_roc <- function() {
+  op <- par(mar = c(4, 4.6, 1.2, 1.5), mgp = c(2.6, .7, 0),
+            xaxs = "i", yaxs = "i", col.axis = muted, col.lab = ink,
+            las = 1, bty = "n")
+  on.exit(par(op))
+  plot(0:1, 0:1, type = "n", xlab = "False positive rate", ylab = "Sensitivity")
+  abline(h = (0:5) / 5, v = (0:5) / 5, col = grid)
+  abline(a = 0, b = 1, col = "#94A6B0", lty = 3)
+  models <- c("Logistic (4)", "Lasso", "Pruned tree")
+  colors <- c(ink, green, rust)
+  for (j in seq_along(models)) {
+    m <- models[j]
+    curve <- roc_fit(truth, pred$primary[, m])
+    lines(1 - curve$specificities, curve$sensitivities, col = colors[j], lwd = 2, lty = j)
+    points(1 - scores[m,"Specificity"], scores[m,"Sensitivity"], pch = 21,
+           bg = colors[j], col = "white", cex = 1.25)
+  }
+  legend("bottomright", legend = paste0(models, "   ", fmt(scores[models, "AUC"], 3)),
+         lty = 1:3, lwd = 2, col = colors, cex = .86, text.col = ink, bg = "white", box.col = NA)
+}
+draw_roc()
+```
+
+
+The area under the ROC curve for our four-variable logistic model is **`r fmt(ref["AUC"],4)`** (95% DeLong interval `r fmt(auc_ci[1],3)` to `r fmt(auc_ci[3],3)`). In other words, if we randomly choose one positive and one negative observation, the model gives the positive observation a higher score in about 86% of pairs, counting ties as half.
+
+Overall, the difference in accuracy between our manually selected logistic model and the penalized models is small. The full tree and the pruned tree are easier to follow one split at a time, but both have lower sensitivity than the four-variable logistic model at this cutoff.
+
+
+## Model fitting and validation {#validation}
+
+**Regression.** The equations and tree diagrams describe the fits to the observed data. For the prediction comparison, we repeat five-fold cross-validation five times. Within each training portion, we use five inner folds to choose the penalty with the lowest mean squared error. The prediction comparison fits regression trees with a minimum of ten observations to split a node and four in each leaf. We grow the initial tree with `cp = 0` and prune it using the one-standard-error rule. The descriptive trees use the default `rpart` settings and the predictors indicated in each section.
+
+Each observation receives one held-out prediction per repeat. We calculate RMSE and MAE from those predictions and average the scores over the five repeats. The plotted ranges describe variation across the partitions. Randomly dividing the regions this way does not tell us how the models would perform in a different country or time period.
+
+**Time series.** For Lake Huron we preserve the chronological order. Each one-year forecast uses the observations available before that year. We extend the training period by one observation after each forecast.
+
+**Classification.** We retain the supplied training and test sets. For the penalized models, we use the same ten stratified training folds to select λ. `glmnet` standardizes the predictors during fitting. `rpart` uses its own training folds for pruning. The initial classification tree uses at least 20 observations per split and seven per leaf. We report the two penalty rules separately. The test data have been examined in earlier analyses, and the results describe this study population.
+
+### R code for the fitted models
+
+The following sections show the code used to fit the models and calculate the scores. The complete analysis, including the plotting functions, is in `predictive_modeling.Rmd`.
+
+```{r code-view,results='asis'}
+sections <- c("setup"="Packages and settings",
+              "shared-functions"="Cross-validation folds, penalties and tree pruning",
+              "classification-fit"="Logistic regression, classification trees and test metrics",
+              "continuous-models"="Repeated cross-validation for the Swiss and US data",
+              "original-models"="Linear models, regression trees and the Lake Huron time series")
+for (key in names(sections)) {
+  source_text <- paste(knitr::knit_code$get(key),collapse="\n")
+  stopifnot(nchar(source_text)>100)
+  cat("\n<details>\n<summary>",sections[[key]],"</summary>\n\n",
+      "<pre><code>",htmltools::htmlEscape(source_text),"</code></pre>\n\n</details>\n\n",sep="")
+}
+```
+
+
+## Data and software {#sources}
+
+- [United Nations national statistics](https://search.r-project.org/CRAN/refmans/carData/html/UN.html) · `carData::UN`
+- [Swiss fertility and socioeconomic indicators](https://stat.ethz.ch/R-manual/R-devel/library/datasets/html/swiss.html) · `datasets::swiss`
+- [US state statistics](https://stat.ethz.ch/R-manual/R-devel/library/datasets/html/state.html) · `datasets::state.x77`
+- [Annual lake levels](https://stat.ethz.ch/R-manual/R-devel/library/datasets/html/LakeHuron.html) · `datasets::LakeHuron`
+- [Pima diabetes records](https://stat.ethz.ch/R-manual/R-devel/library/MASS/html/Pima.tr.html) · `MASS::Pima.tr` and `MASS::Pima.te`
+
+```{r versions,results='asis'}
+versions <- vapply(required, function(pkg) as.character(packageVersion(pkg)), character(1))
+cat("Rendered with R ", as.character(getRversion()), " and Pandoc ",
+    as.character(rmarkdown::pandoc_version()), ".\n\n",
+    paste(paste(required, versions), collapse = " · "), "\n", sep = "")
+```
